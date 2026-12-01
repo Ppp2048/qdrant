@@ -11,6 +11,7 @@ pub mod ops;
 pub mod pre_encoded;
 #[cfg(feature = "remote-indexing")]
 pub mod remote_indexing;
+mod request_deadline;
 pub mod transport_channel_pool;
 pub mod validate;
 

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rand::{RngExt, rng};
 use tokio::select;
@@ -15,6 +15,7 @@ use crate::grpc::dynamic_channel_pool::DynamicChannelPool;
 use crate::grpc::dynamic_pool::CountedItem;
 use crate::grpc::qdrant::HealthCheckRequest;
 use crate::grpc::qdrant::qdrant_client::QdrantClient;
+use crate::grpc::request_deadline::RequestDeadline;
 
 /// Maximum lifetime of a gRPC channel.
 ///
@@ -79,13 +80,15 @@ enum RequestFailure {
 
 /// Interceptor applied to all outgoing internal gRPC requests.
 /// Adds a default timeout and optionally injects an API key for cluster authentication.
+/// Records the request's deadline, so that an expired deadline can be reported as such.
 pub struct PoolInterceptor {
     default_timeout: Duration,
     api_key: Option<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>,
+    deadline: RequestDeadline,
 }
 
 impl PoolInterceptor {
-    fn new(default_timeout: Duration, api_key: Option<String>) -> Self {
+    fn new(default_timeout: Duration, api_key: Option<String>, deadline: RequestDeadline) -> Self {
         Self {
             default_timeout,
             api_key: api_key.map(|k| {
@@ -95,6 +98,7 @@ impl PoolInterceptor {
                 value.set_sensitive(true);
                 value
             }),
+            deadline,
         }
     }
 }
@@ -104,6 +108,7 @@ impl Interceptor for PoolInterceptor {
         if request.metadata().get("grpc-timeout").is_none() {
             request.set_timeout(self.default_timeout);
         }
+        self.deadline.record(request.metadata());
         if let Some(ref api_key) = self.api_key
             && request.metadata().get(HTTP_HEADER_API_KEY).is_none()
         {
@@ -285,11 +290,13 @@ impl TransportChannelPool {
             }
         };
 
+        let deadline = RequestDeadline::default();
         let intercepted_channel = InterceptedService::new(
             channel.item().clone(),
-            PoolInterceptor::new(timeout, self.api_key.clone()),
+            PoolInterceptor::new(timeout, self.api_key.clone(), deadline.clone()),
         );
 
+        let started = Instant::now();
         let result: RequestFailure = select! {
             res = f(intercepted_channel) => {
                 match res {
@@ -297,7 +304,7 @@ impl TransportChannelPool {
                         channel.report_success();
                         return Ok(body);
                     },
-                    Err(err) => RequestFailure::RequestError(err)
+                    Err(err) => RequestFailure::RequestError(deadline.classify(err, started.elapsed()))
                 }
             }
             res = self.check_connectability(uri) => {
@@ -461,5 +468,87 @@ impl TransportChannelPool {
     /// Default time to wait for a request to complete.
     pub fn request_timeout(&self) -> Duration {
         self.grpc_timeout
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::net::TcpListener;
+    use tonic::transport::Server;
+    use tonic::transport::server::TcpIncoming;
+    use tonic::{Response, async_trait};
+
+    use super::*;
+    use crate::grpc::qdrant::HealthCheckReply;
+    use crate::grpc::qdrant::qdrant_server::{Qdrant, QdrantServer};
+
+    /// Answers health checks only after a long delay, and counts how often it is called.
+    struct SlowQdrant {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Qdrant for SlowQdrant {
+        async fn health_check(
+            &self,
+            _request: Request<HealthCheckRequest>,
+        ) -> Result<Response<HealthCheckReply>, Status> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(Response::new(HealthCheckReply {
+                title: String::new(),
+                version: String::new(),
+                commit: None,
+            }))
+        }
+    }
+
+    /// A request that runs past its `grpc-timeout` must fail with `DeadlineExceeded`, without
+    /// retries. Tonic's server reports it as `Cancelled`, which the pool used to retry.
+    #[tokio::test]
+    async fn test_expired_deadline_is_deadline_exceeded() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri: Uri = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let service = QdrantServer::new(SlowQdrant {
+            calls: calls.clone(),
+        });
+        let server = tokio::spawn(
+            Server::builder()
+                .add_service(service)
+                .serve_with_incoming(TcpIncoming::from(listener)),
+        );
+
+        let pool = TransportChannelPool::default();
+        let timeout = Duration::from_millis(300);
+        let result = pool
+            .with_channel(&uri, |channel| async move {
+                let mut client = QdrantClient::new(channel);
+                let mut request = Request::new(HealthCheckRequest {});
+                request.set_timeout(timeout);
+                client.health_check(request).await
+            })
+            .await;
+
+        match result {
+            Err(RequestError::FromClosure(status)) => {
+                assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
+            }
+            Err(RequestError::Tonic(err)) => panic!("unexpected transport error: {err}"),
+            Ok(_) => panic!("request must time out"),
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "timed-out request was retried"
+        );
+
+        server.abort();
     }
 }
