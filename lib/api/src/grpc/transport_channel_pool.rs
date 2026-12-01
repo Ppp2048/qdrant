@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rand::{RngExt, rng};
 use tokio::select;
@@ -80,7 +80,8 @@ enum RequestFailure {
 
 /// Interceptor applied to all outgoing internal gRPC requests.
 /// Adds a default timeout and optionally injects an API key for cluster authentication.
-/// Records the request's deadline, so that an expired deadline can be reported as such.
+/// Records the request's deadline and when it was sent, so that an expired deadline can be
+/// reported as such. See `RequestDeadline` for how that is decided.
 pub struct PoolInterceptor {
     default_timeout: Duration,
     api_key: Option<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>,
@@ -296,7 +297,6 @@ impl TransportChannelPool {
             PoolInterceptor::new(timeout, self.api_key.clone(), deadline.clone()),
         );
 
-        let started = Instant::now();
         let result: RequestFailure = select! {
             res = f(intercepted_channel) => {
                 match res {
@@ -304,7 +304,7 @@ impl TransportChannelPool {
                         channel.report_success();
                         return Ok(body);
                     },
-                    Err(err) => RequestFailure::RequestError(deadline.classify(err, started.elapsed()))
+                    Err(err) => RequestFailure::RequestError(deadline.classify(err))
                 }
             }
             res = self.check_connectability(uri) => {
